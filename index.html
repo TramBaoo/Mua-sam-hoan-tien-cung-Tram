@@ -100,6 +100,16 @@ nav button.active{color:var(--green);font-weight:800}
 <body>
 
 <div id="toastBox" class="toast hide"></div>
+<script>
+// Hàm dự phòng được khai báo độc lập trước các script chính.
+// Nếu Firebase tải thành công, module Firebase sẽ thay hàm này.
+window.googleSignIn = function () {
+  alert('Chưa tải được chức năng đăng nhập Google. Hãy mở trang bằng Chrome, tải lại trang và thử lại. Nếu vẫn hiện thông báo này, kết nối Firebase chưa tải được.');
+};
+window.googleSignOut = function () {
+  alert('Chức năng đăng xuất Google chưa sẵn sàng.');
+};
+</script>
 
 <div id="roleModal" class="modal-backdrop hide">
   <div class="modal-card">
@@ -157,7 +167,7 @@ nav button.active{color:var(--green);font-weight:800}
       <small id="googleAccountLabel" style="display:none"></small>
     </div>
     <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end">
-      <button class="role-chip" id="googleSignInBtn" onclick="googleSignIn()">🔐 Đăng nhập Google</button>
+      <button type="button" class="role-chip" id="googleSignInBtn" onclick="window.googleSignIn()">🔐 Đăng nhập Google</button>
       <button class="role-chip hide" id="googleSignOutBtn" onclick="googleSignOut()">Đăng xuất</button>
       <button class="role-chip hide" id="roleSwitchBtn" onclick="openRoleModal()">🔄 Đổi vai trò</button>
     </div>
@@ -303,4 +313,672 @@ nav button.active{color:var(--green);font-weight:800}
 
       <div class="panel">
         <h2>⚡ Quản lý đơn hàng (Mua thành công / Duyệt nhanh / Hủy đơn)</h2>
-        <div id="adminOrderList"><p class="muted">Chưa có đơn hàng nào.</p></div
+        <div id="adminOrderList"><p class="muted">Chưa có đơn hàng nào.</p></div>
+      </div>
+
+      <div class="panel">
+        <h2>🏦 Quản lý lệnh rút tiền</h2>
+        <div id="adminWithdrawList"><p class="muted">Chưa có lệnh rút tiền nào.</p></div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<button class="chat-fab" onclick="toggleChat()">💬</button>
+<div class="chatbox" id="chatbox">
+  <div class="chathead"><span>🐸 Con Xanh Lè hỗ trợ</span><span style="cursor:pointer" onclick="toggleChat()">✕</span></div>
+  <div class="chatbody" id="chatbody">
+    <div class="msg">Chào chủ nhân! Dán link sản phẩm để kiểm tra hoàn tiền &amp; sao ngay nhé 🐸💚</div>
+  </div>
+  <div class="chatinput">
+    <input id="chatInput" placeholder="Hỏi Con Xanh Lè..." onkeydown="if(event.key==='Enter')sendChat()">
+    <button class="btn sm" onclick="sendChat()">Gửi</button>
+  </div>
+</div>
+
+<nav>
+  <button class="active" data-page="home" onclick="showPage('home')"><span>🏠</span>Trang chủ</button>
+  <button data-page="orders" onclick="showPage('orders')"><span>📦</span>Đơn hàng</button>
+  <button data-page="wallet" onclick="showPage('wallet')"><span>💰</span>Ví</button>
+  <button data-page="points" onclick="showPage('points')"><span>⭐</span>Điểm</button>
+  <button data-page="vouchers" onclick="showPage('vouchers')"><span>📱</span>Mời SĐT</button>
+  <button id="navAdminBtn" class="hide" data-page="adminManage" onclick="showPage('adminManage')"><span>👑</span>Quản trị</button>
+</nav>
+
+<script>
+const DEFAULT_INVITE_PHONE = '0929657967';
+const STORAGE_KEY = 'tram_cashback_app_v1';
+
+const defaultState = {
+  role: 'guest',
+  googleUser: null,
+  adminPass: '',
+  guest: { phone: '', name: '', invitedBy: '', bonusLocked: 0, bonusUnlocked: false, purchasedCount: 0 },
+  balance: 0,
+  pendingBalance: 0,
+  points: 0,
+  pendingPoints: 0,
+  withdrawCount: 0,
+  orderFilter: 'all',
+  catalog: [
+    { id: 'cat-1', title: '[Shopee] Thẻ Đeo Bảng Tên Uhoo Cá Tính - Ngang', price: 23, rate: 2.5, affLink: 'https://collshp.com/baotram22679467' }
+  ],
+  orders: [],
+  withdraws: [],
+  walletLogs: []
+};
+
+let state = loadState();
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return structuredClone(defaultState);
+    const parsed = JSON.parse(raw);
+    return {
+      ...structuredClone(defaultState),
+      ...parsed,
+      guest: { ...structuredClone(defaultState.guest), ...(parsed.guest || {}) },
+      googleUser: parsed.googleUser || null
+    };
+  } catch (e) {
+    return structuredClone(defaultState);
+  }
+}
+
+function saveState() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
+
+function formatVND(num) {
+  return (Number(num) || 0).toLocaleString('vi-VN') + 'đ';
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toastBox');
+  el.textContent = msg;
+  el.classList.remove('hide');
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => el.classList.add('hide'), 2600);
+}
+
+/**
+ * Tính khoản hoa hồng ước tính từ giá và tỷ lệ do Admin nhập. Đây không phải số tiền đã được sàn xác nhận.
+ */
+function calcRealCashbackBoosted(price, realRatePercent = 0) {
+  const numericPrice = Number(price) || 0;
+  const numericRate = Number(realRatePercent) || 0;
+  if (numericPrice <= 0 || numericRate <= 0) return 0;
+  return Math.round((numericPrice * numericRate) / 100);
+}
+
+function calcPointsFromPrice(price) {
+  const p = Number(price) || 0;
+  if (p >= 100000) return 5;
+  if (p >= 30000) return 2;
+  return 1;
+}
+
+function showPage(pageId) {
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+
+  const isAdminPage = pageId === 'adminManage';
+  document.getElementById('shoppingView').classList.toggle('hide', isAdminPage);
+  document.getElementById('adminPanelArea').classList.toggle('hide', !isAdminPage);
+
+  const targetPage = document.getElementById(pageId);
+  if (targetPage) targetPage.classList.add('active');
+  const targetNav = document.querySelector(`nav button[data-page="${pageId}"]`);
+  if (targetNav) targetNav.classList.add('active');
+  renderAll();
+}
+
+function openRoleModal() {
+  document.getElementById('roleModal').classList.remove('hide');
+  backToRoleSelect();
+}
+
+function backToRoleSelect() {
+  document.getElementById('roleSelectStep').classList.remove('hide');
+  document.getElementById('adminCreatePassStep').classList.add('hide');
+  document.getElementById('adminLoginPassStep').classList.add('hide');
+}
+
+function chooseGuest() {
+  state.role = 'guest';
+  saveState();
+  document.getElementById('roleModal').classList.add('hide');
+  showPage('home');
+  showToast('Đã chuyển sang chế độ Khách 🛍️');
+}
+
+function chooseAdminStep() {
+  document.getElementById('roleSelectStep').classList.add('hide');
+  if (!state.adminPass) {
+    document.getElementById('adminCreatePassStep').classList.remove('hide');
+  } else {
+    document.getElementById('adminLoginPassStep').classList.remove('hide');
+  }
+}
+
+function createAdminPassword() {
+  const p1 = document.getElementById('newAdminPass').value.trim();
+  const p2 = document.getElementById('confirmAdminPass').value.trim();
+  const msg = document.getElementById('createPassMsg');
+  if (p1.length < 4) { msg.textContent = 'Mật khẩu tối thiểu 4 ký tự nhé!'; return; }
+  if (p1 !== p2) { msg.textContent = 'Hai lần nhập mật khẩu chưa khớp!'; return; }
+  state.adminPass = p1;
+  state.role = 'admin';
+  saveState();
+  document.getElementById('roleModal').classList.add('hide');
+  showPage('adminManage');
+  showToast('Đã tạo mật khẩu & vào Admin 👑');
+}
+
+function loginAdminWithPassword() {
+  const pass = document.getElementById('loginAdminPass').value.trim();
+  const msg = document.getElementById('loginPassMsg');
+  if (pass !== state.adminPass) { msg.textContent = 'Sai mật khẩu Admin rồi!'; return; }
+  state.role = 'admin';
+  saveState();
+  document.getElementById('roleModal').classList.add('hide');
+  document.getElementById('loginAdminPass').value = '';
+  msg.textContent = '';
+  showPage('adminManage');
+  showToast('Chào mừng Admin quay lại 👑');
+}
+
+function logoutAdminToGuest() {
+  state.role = 'guest';
+  saveState();
+  showPage('home');
+  showToast('Đã về chế độ Khách');
+}
+
+function openBuyerSwitch() {
+  document.getElementById('guestPhoneInput').value = state.guest.phone || '';
+  document.getElementById('guestNameInput').value = state.guest.name || '';
+  document.getElementById('guestInviteInput').value = state.guest.invitedBy || '';
+  document.getElementById('guestRegisterModal').classList.remove('hide');
+}
+
+function completeGuestRegister() {
+  const phone = document.getElementById('guestPhoneInput').value.trim();
+  const name = document.getElementById('guestNameInput').value.trim();
+  const inviter = document.getElementById('guestInviteInput').value.trim();
+  const msg = document.getElementById('guestRegMsg');
+
+  if (!phone || phone.length < 8) {
+    msg.textContent = 'Vui lòng nhập số điện thoại hợp lệ (tối thiểu 8 số)!';
+    return;
+  }
+  state.guest.phone = phone;
+  if (name) state.guest.name = name;
+  if (inviter && !state.guest.invitedBy) {
+    state.guest.invitedBy = inviter;
+    state.guest.bonusLocked = 10000;
+  }
+  msg.textContent = '';
+  saveState();
+  document.getElementById('guestRegisterModal').classList.add('hide');
+  renderAll();
+  showToast('Đã lưu thông tin SĐT 🎉');
+}
+
+function addLink() {
+  const link = document.getElementById('productLink').value.trim();
+  const msgEl = document.getElementById('linkMessage');
+  if (!link) {
+    msgEl.textContent = 'Chủ nhân dán link sản phẩm trước rồi bấm kiểm tra nhé!';
+    return;
+  }
+
+  const matched = state.catalog.find(item => item.affLink && (link.includes(item.affLink) || item.affLink.includes(link)));
+  if (!matched) {
+    msgEl.textContent = 'Chưa có sản phẩm này trong kho dữ liệu. Admin cần thêm đúng tên, giá, tỷ lệ và link affiliate trước; app không tự đoán giá hay hoa hồng.';
+    return;
+  }
+  const price = Number(matched.price);
+  const rate = Number(matched.rate);
+  const title = matched.title;
+  const cashback = calcRealCashbackBoosted(price, rate);
+  const points = calcPointsFromPrice(price);
+
+  const order = {
+    id: 'ORD-' + Date.now().toString().slice(-5),
+    title,
+    link,
+    price,
+    rate,
+    cashback,
+    points,
+    status: 'pending_buy'
+  };
+
+  state.orders.unshift(order);
+  document.getElementById('productLink').value = '';
+  msgEl.textContent = `Đã lưu đơn theo dõi ${order.id} — Hoa hồng ước tính ${formatVND(cashback)} (+${points} ⭐), chưa được sàn xác nhận.`;
+  saveState();
+  renderAll();
+}
+
+function markOrderBought(orderId) {
+  const order = state.orders.find(o => o.id === orderId);
+  if (!order || order.status !== 'pending_buy') return;
+  order.status = 'waiting_approve';
+  state.pendingBalance += order.cashback;
+  state.pendingPoints += order.points;
+  state.guest.purchasedCount += 1;
+
+  if (state.guest.bonusLocked > 0 && !state.guest.bonusUnlocked) {
+    const unlockedAmt = state.guest.bonusLocked;
+    state.guest.bonusLocked = 0;
+    state.guest.bonusUnlocked = true;
+    state.balance += unlockedAmt;
+    state.walletLogs.unshift({
+      text: `🔓 Mở khóa ${formatVND(unlockedAmt)} thưởng mời SĐT sau khi mua 1 mặt hàng`,
+      amount: unlockedAmt,
+      type: 'in'
+    });
+  }
+
+  saveState();
+  renderAll();
+  showToast('Đã chuyển trạng thái theo dõi. Chưa có xác nhận mua hàng hoặc hoa hồng từ sàn.');
+}
+
+function approveOrder(orderId) {
+  const order = state.orders.find(o => o.id === orderId);
+  if (!order || order.status === 'approved' || order.status === 'cancelled') return;
+
+  if (order.status === 'waiting_approve') {
+    state.pendingBalance = Math.max(0, state.pendingBalance - order.cashback);
+    state.pendingPoints = Math.max(0, state.pendingPoints - order.points);
+  }
+  order.status = 'approved';
+  state.balance += order.cashback;
+  state.points += order.points;
+  state.walletLogs.unshift({
+    text: `✅ Duyệt hoàn tiền đơn ${order.id} (${order.title})`,
+    amount: order.cashback,
+    type: 'in'
+  });
+
+  saveState();
+  renderAll();
+  showToast(`Đã cập nhật số liệu nội bộ ${formatVND(order.cashback)}. Đây chưa phải tiền thật có thể rút.`);
+}
+
+function cancelOrder(orderId) {
+  const order = state.orders.find(o => o.id === orderId);
+  if (!order || order.status === 'cancelled') return;
+
+  if (order.status === 'waiting_approve') {
+    state.pendingBalance = Math.max(0, state.pendingBalance - order.cashback);
+    state.pendingPoints = Math.max(0, state.pendingPoints - order.points);
+  } else if (order.status === 'approved') {
+    state.balance = Math.max(0, state.balance - order.cashback);
+    state.points = Math.max(0, state.points - order.points);
+  }
+
+  order.status = 'cancelled';
+  order.cashback = 0;
+  order.points = 0;
+  saveState();
+  renderAll();
+  showToast('Đã hủy đơn (0đ & 0 sao)');
+}
+
+function setOrderFilter(filter) {
+  state.orderFilter = filter;
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.toggle('active', b.dataset.filter === filter));
+  renderOrders();
+}
+
+function updateWithdrawPlaceholder() {
+  const method = document.getElementById('withdrawMethod').value;
+  document.getElementById('withdrawAccount').placeholder =
+    (method === 'MoMo' || method === 'ZaloPay') ? `Nhập SĐT ví ${method}` : `Nhập số tài khoản ${method}`;
+}
+
+function requestWithdraw() {
+  const method = document.getElementById('withdrawMethod').value;
+  const account = document.getElementById('withdrawAccount').value.trim();
+  const holder = document.getElementById('withdrawHolder').value.trim();
+  const amount = Number(document.getElementById('withdrawAmount').value);
+  const msg = document.getElementById('withdrawMsg');
+  const minAmount = state.withdrawCount === 0 ? 10000 : 50000;
+
+  if (!account || !holder) {
+    msg.textContent = 'Nhập đầy đủ số tài khoản/ví và tên chủ tài khoản nhé!';
+    return;
+  }
+  if (!amount || amount < minAmount) {
+    msg.textContent = `Số tiền rút tối thiểu hiện tại là ${formatVND(minAmount)}!`;
+    return;
+  }
+  if (amount > state.balance) {
+    msg.textContent = 'Số dư tài khoản chính không đủ để rút!';
+    return;
+  }
+
+  state.balance -= amount;
+  state.withdrawCount += 1;
+  const wd = {
+    id: 'WD-' + Date.now().toString().slice(-5),
+    method,
+    account,
+    holder,
+    amount,
+    status: 'pending'
+  };
+  state.withdraws.unshift(wd);
+  state.walletLogs.unshift({
+    text: `🏦 Tạo lệnh rút ${formatVND(amount)} về ${method} (${account})`,
+    amount: -amount,
+    type: 'out'
+  });
+
+  document.getElementById('withdrawAccount').value = '';
+  document.getElementById('withdrawHolder').value = '';
+  document.getElementById('withdrawAmount').value = '';
+  msg.textContent = `Đã tạo lệnh rút ${wd.id} (${formatVND(amount)}) — Trạng thái: Đang chờ.`;
+  saveState();
+  renderAll();
+}
+
+function advanceWithdraw(wdId, nextStatus) {
+  const wd = state.withdraws.find(w => w.id === wdId);
+  if (!wd) return;
+  wd.status = nextStatus;
+  saveState();
+  renderAll();
+  showToast(`Cập nhật lệnh ${wdId}: ${nextStatus === 'processing' ? 'Đang xử lý' : 'Thành công'}`);
+}
+
+function saveCatalogItem() {
+  const title = document.getElementById('adminProdTitle').value.trim();
+  const price = Number(document.getElementById('adminProdPrice').value);
+  const rate = Number(document.getElementById('adminProdRate').value);
+  const affLink = document.getElementById('adminProdAffLink').value.trim();
+
+  if (!title || price <= 0) {
+    showToast('Nhập tên sản phẩm và giá hợp lệ nhé!');
+    return;
+  }
+  state.catalog.unshift({
+    id: 'cat-' + Date.now(),
+    title,
+    price,
+    rate: rate || 0,
+    affLink
+  });
+  document.getElementById('adminProdTitle').value = '';
+  document.getElementById('adminProdPrice').value = '';
+  document.getElementById('adminProdRate').value = '';
+  document.getElementById('adminProdAffLink').value = '';
+  saveState();
+  renderAll();
+  showToast('Đã lưu sản phẩm vào kho!');
+}
+
+function deleteCatalogItem(id) {
+  state.catalog = state.catalog.filter(c => c.id !== id);
+  saveState();
+  renderAll();
+}
+
+function getInviteCode() {
+  return (state.guest.phone && state.guest.phone.trim()) || DEFAULT_INVITE_PHONE;
+}
+
+function copyInviteCodeOnly() {
+  const code = getInviteCode();
+  navigator.clipboard?.writeText(code);
+  document.getElementById('inviteMsg').textContent = `Đã sao chép mã SĐT: ${code}`;
+  showToast('Đã sao chép mã mời SĐT');
+}
+
+function copyInviteText() {
+  const code = getInviteCode();
+  const text = `Dùng SĐT ${code} làm mã mời trên Hoàn Tiền Cùng Trâm để nhận 10.000đ (mua 1 mặt hàng mở khóa) & hoàn tiền mua sắm!`;
+  navigator.clipboard?.writeText(text);
+  document.getElementById('inviteMsg').textContent = 'Đã sao chép nội dung lời mời!';
+  showToast('Đã sao chép lời mời');
+}
+
+function redeemInviteCode() {
+  const code = document.getElementById('redeemInviteInput').value.trim();
+  if (!code) { showToast('Nhập SĐT người mời trước nhé!'); return; }
+  if (state.guest.invitedBy) {
+    showToast('Tài khoản đã áp dụng SĐT người mời rồi!');
+    return;
+  }
+  state.guest.invitedBy = code;
+  if (!state.guest.bonusUnlocked) {
+    state.guest.bonusLocked = 10000;
+  }
+  saveState();
+  renderAll();
+  showToast('Đã áp dụng SĐT mời — Nhận 10.000đ khóa (mua 1 món mở)!');
+}
+
+function toggleChat() {
+  document.getElementById('chatbox').classList.toggle('show');
+}
+
+function sendChat() {
+  const input = document.getElementById('chatInput');
+  const txt = input.value.trim();
+  if (!txt) return;
+  const body = document.getElementById('chatbody');
+  body.innerHTML += `<div class="msg me">${txt}</div>`;
+  input.value = '';
+  body.innerHTML += `<div class="msg">Dán link sản phẩm đã có trong kho để xem hoa hồng ước tính nhé! Con số trong app chưa phải tiền hoàn được sàn xác nhận và chưa thể rút thật 🐸💚</div>`;
+  body.scrollTop = body.scrollHeight;
+}
+
+function renderOrders() {
+  const wrap = document.getElementById('orderList');
+  const list = state.orders.filter(o => state.orderFilter === 'all' || o.status === state.orderFilter);
+  if (!list.length) {
+    wrap.innerHTML = '<p class="muted">Không có đơn hàng nào trong mục này.</p>';
+    return;
+  }
+  const badgeMap = {
+    pending_buy: '<span class="tag proc">Đang theo dõi</span>',
+    waiting_approve: '<span class="tag wait">⏳ Chờ duyệt tiền</span>',
+    approved: '<span class="tag">✅ Đã duyệt</span>',
+    cancelled: '<span class="tag sad">❌ Đơn đã hủy</span>'
+  };
+  wrap.innerHTML = list.map(o => `
+    <div class="item">
+      <div>${badgeMap[o.status] || ''} <b>${o.id}</b></div>
+      <div style="margin-top:5px"><b>${o.title}</b></div>
+      <div class="muted">Giá: ${formatVND(o.price)} • Hoa hồng: ${o.rate}%</div>
+      <div class="reward-line">Hoàn: ${formatVND(o.cashback)} • Thưởng: +${o.points} ⭐</div>
+      ${o.status === 'pending_buy' ? `<div class="btn-row"><button class="btn sm" onclick="markOrderBought('${o.id}')">🛒 Tôi đã mua món này</button></div>` : ''}
+    </div>
+  `).join('');
+}
+
+function renderAll() {
+  const isAdmin = state.role === 'admin';
+  document.getElementById('roleSwitchBtn').classList.toggle('hide', !isAdmin && !state.adminPass && state.role !== 'guest');
+  document.getElementById('navAdminBtn').classList.toggle('hide', !isAdmin);
+
+  const waitCount = state.orders.filter(o => o.status === 'waiting_approve').length;
+  const cancelCount = state.orders.filter(o => o.status === 'cancelled').length;
+  document.getElementById('homeOrderSub').textContent = `${waitCount} chờ duyệt • ${cancelCount} đã hủy`;
+  document.getElementById('homeWalletSub').textContent = `Chính: ${formatVND(state.balance)} • Khóa: ${formatVND(state.guest.bonusLocked)}`;
+  document.getElementById('homePointsSub').textContent = `Chính: ${state.points} ⭐ • Chờ: ${state.pendingPoints} ⭐`;
+
+  document.getElementById('balance').textContent = formatVND(state.balance);
+  document.getElementById('lockedBonusText').textContent = `🔒 Tiền thưởng mời SĐT đang khóa (chờ mua 1 mặt hàng): ${formatVND(state.guest.bonusLocked)}`;
+  document.getElementById('pendingBalanceText').textContent = `⏳ Đang chờ duyệt tiền: ${formatVND(state.pendingBalance)}`;
+  document.getElementById('minWithdrawNotice').textContent =
+    state.withdrawCount === 0
+      ? '💡 Min rút lần đầu: 10.000đ • Từ lần 2 trở đi: 50.000đ'
+      : '💡 Min rút từ lần 2 trở đi: 50.000đ';
+
+  document.getElementById('pointsStat').textContent = `${state.points} ⭐`;
+  document.getElementById('pendingPointsText').textContent = `⏳ Sao đang chờ duyệt: ${state.pendingPoints} ⭐`;
+
+  const code = getInviteCode();
+  document.getElementById('inviteCodeText').textContent = code;
+  document.getElementById('headerSub').textContent = `Mã mời bằng SĐT: ${code} • Thưởng giới thiệu (chưa kích hoạt)`;
+  document.getElementById('inviteSummaryText').textContent =
+    `Tài khoản đang dùng: ${state.guest.phone || 'Chưa nhập SĐT'} • Mã mời: ${code}`;
+  document.getElementById('inviteBonusStatus').textContent = state.guest.invitedBy
+    ? `Đã nhập SĐT mời: ${state.guest.invitedBy} (${state.guest.bonusUnlocked ? 'Đã mở khóa 10.000đ vào Ví chính' : 'Đang khóa 10.000đ — mua 1 món sẽ mở'})`
+    : 'Chưa nhập SĐT người mời.';
+
+  const latest = state.orders[0];
+  document.getElementById('latestResultBox').innerHTML = latest ? `
+    <div class="preview-card">
+      <span class="tag">Hoa hồng ước tính (chưa xác nhận)</span>
+      <div class="preview-title">${latest.title}</div>
+      <div class="info-grid">
+        <div class="info-box"><small>Giá sản phẩm</small><b>${formatVND(latest.price)}</b></div>
+        <div class="info-box"><small>Hoàn tiền</small><b>${formatVND(latest.cashback)}</b></div>
+        <div class="info-box"><small>% Hoa hồng</small><b>${latest.rate}%</b></div>
+        <div class="info-box"><small>Điểm thưởng</small><b>+${latest.points} ⭐</b></div>
+      </div>
+      ${latest.link ? `<a class="btn light sm" style="width:100%" href="${latest.link}" target="_blank" rel="noopener">🔗 Mở link mua hàng</a>` : ''}
+    </div>
+  ` : '';
+
+  renderOrders();
+
+  const wdWrap = document.getElementById('withdrawHistory');
+  wdWrap.innerHTML = state.withdraws.length ? state.withdraws.map(w => {
+    const st = w.status === 'success'
+      ? '<span class="tag">Thành công</span>'
+      : w.status === 'processing'
+        ? '<span class="tag proc">Đang xử lý</span>'
+        : '<span class="tag wait">Đang chờ</span>';
+    return `<div class="item">${st} <b>${w.id}</b> • <b>${formatVND(w.amount)}</b><div class="muted">${w.method} - ${w.account} (${w.holder})</div></div>`;
+  }).join('') : '<p class="muted">Chưa có lệnh rút tiền nào.</p>';
+
+  const logWrap = document.getElementById('walletHistory');
+  logWrap.innerHTML = state.walletLogs.length ? state.walletLogs.map(l => `
+    <div class="item">${l.text} <b style="color:${l.amount >= 0 ? '#087333' : '#b94331'}">(${l.amount >= 0 ? '+' : ''}${formatVND(l.amount)})</b></div>
+  `).join('') : '<p class="muted">Chưa có giao dịch.</p>';
+
+  document.getElementById('adminCatalogList').innerHTML = state.catalog.map(c => {
+    const previewCash = calcRealCashbackBoosted(c.price, c.rate);
+    return `
+      <div class="catalog-item">
+        <b>${c.title}</b>
+        <div class="muted">Giá: ${formatVND(c.price)} • Hoa hồng: ${c.rate}% • Hoàn: <b>${formatVND(previewCash)}</b></div>
+        <div class="btn-row"><button class="btn red sm" onclick="deleteCatalogItem('${c.id}')">Xóa</button></div>
+      </div>
+    `;
+  }).join('');
+
+  document.getElementById('adminOrderList').innerHTML = state.orders.length ? state.orders.map(o => `
+    <div class="item">
+      <b>${o.id}</b> — ${o.title} (${formatVND(o.cashback)} • +${o.points} ⭐) — <i>${o.status}</i>
+      <div class="btn-row">
+        <button class="btn sm" onclick="approveOrder('${o.id}')">✅ Duyệt nhanh</button>
+        <button class="btn red sm" onclick="cancelOrder('${o.id}')">❌ Hủy đơn</button>
+      </div>
+    </div>
+  `).join('') : '<p class="muted">Chưa có đơn hàng nào.</p>';
+
+  document.getElementById('adminWithdrawList').innerHTML = state.withdraws.length ? state.withdraws.map(w => `
+    <div class="item">
+      <b>${w.id}</b> — ${formatVND(w.amount)} (${w.method} • ${w.account}) — <i>${w.status}</i>
+      <div class="btn-row">
+        <button class="btn blue sm" onclick="advanceWithdraw('${w.id}','processing')">⚙️ Đang xử lý</button>
+        <button class="btn sm" onclick="advanceWithdraw('${w.id}','success')">✅ Thành công</button>
+      </div>
+    </div>
+  `).join('') : '<p class="muted">Chưa có lệnh rút tiền nào.</p>';
+}
+
+// Luon co ham xu ly click ke ca khi Firebase module chua tai duoc.
+window.googleSignIn = async function() {
+  alert('Firebase đang tải hoặc chưa kết nối được. Hãy tải lại trang; nếu vẫn vậy, kiểm tra kết nối mạng và cấu hình Firebase.');
+};
+window.googleSignOut = async function() {
+  alert('Chức năng đăng xuất Google chưa sẵn sàng. Hãy tải lại trang.');
+};
+
+window.applyGoogleUser = function(user) {
+  state.googleUser = user ? { uid: user.uid, displayName: user.displayName || '', email: user.email || '', photoURL: user.photoURL || '' } : null;
+  if (user && !state.guest.name && user.displayName) state.guest.name = user.displayName;
+  saveState();
+  const signIn = document.getElementById('googleSignInBtn');
+  const signOut = document.getElementById('googleSignOutBtn');
+  const label = document.getElementById('googleAccountLabel');
+  if (signIn) signIn.classList.toggle('hide', !!user);
+  if (signOut) signOut.classList.toggle('hide', !user);
+  if (label) {
+    label.style.display = user ? 'block' : 'none';
+    label.textContent = user ? 'Đã đăng nhập Google: ' + (user.displayName || user.email || 'Tài khoản') : '';
+  }
+  if (user) showToast('Đăng nhập Google thành công 💚');
+  renderAll();
+};
+
+updateWithdrawPlaceholder();
+renderAll();
+</script>
+
+<script type="module">
+  import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
+  import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
+
+  const firebaseConfig = {
+    apiKey: 'AIzaSyAy1oH-o1oyC9FCYcDwW36Z6375GxfVwvc',
+    authDomain: 'muasamhoantiencungtram.firebaseapp.com',
+    projectId: 'muasamhoantiencungtram',
+    storageBucket: 'muasamhoantiencungtram.firebasestorage.app',
+    messagingSenderId: '457707437813',
+    appId: '1:457707437813:web:26951efc281ec597f6cfbc',
+    measurementId: 'G-BT2RKHFHPK'
+  };
+
+  let auth;
+  try {
+  const app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+
+  window.googleSignIn = async function() {
+    try {
+      await signInWithPopup(auth, provider);
+    } catch (error) {
+      console.error('Google sign-in error:', error);
+      const messages = {
+        'auth/unauthorized-domain': 'Tên miền trambaoo.github.io cần được thêm vào Firebase Authentication → Settings → Authorized domains.',
+        'auth/popup-blocked': 'Trình duyệt đã chặn cửa sổ đăng nhập. Hãy cho phép cửa sổ bật lên rồi thử lại.',
+        'auth/popup-closed-by-user': 'Cửa sổ đăng nhập đã bị đóng trước khi hoàn tất.',
+        'auth/account-exists-with-different-credential': 'Email này đã được đăng ký bằng một cách đăng nhập khác.',
+        'auth/operation-not-allowed': 'Đăng nhập Google chưa được bật trong Firebase Authentication.'
+      };
+      alert(messages[error.code] || ('Đăng nhập Google chưa thành công: ' + (error.message || error.code)));
+    }
+  };
+
+  window.googleSignOut = async function() {
+    try { await signOut(auth); }
+    catch (error) { alert('Chưa đăng xuất được: ' + (error.message || error.code)); }
+  };
+
+  onAuthStateChanged(auth, user => {
+    if (typeof window.applyGoogleUser === 'function') window.applyGoogleUser(user);
+  });
+  } catch (error) {
+    console.error('Firebase initialization error:', error);
+    window.googleSignIn = async function() {
+      alert('Firebase chưa khởi tạo được: ' + (error.message || error.code || error));
+    };
+  }
+</script>
+</body>
+</html>
+
